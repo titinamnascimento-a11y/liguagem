@@ -1,0 +1,466 @@
+# -*- coding: utf-8 -*-
+"""SIGMA local V2.1: Excel horário + 4 TXT + unificação após publicação.
+
+Regra de unificação derivada do arquivo GitHub `unificando arquivo sigma`.
+Requer selenium, openpyxl e pandas.
+"""
+
+import logging
+import os
+import re
+import shutil
+import time
+import zipfile
+from datetime import datetime, timedelta, time as dtime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from openpyxl import load_workbook
+import pandas as pd
+from selenium import webdriver
+from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+# ----------------------- CONFIGURAÇÃO -----------------------------
+SIGMA_URL = 'https://oltm.vivo.com.br/SigmaFibra/public/index'
+DOWNLOAD_DIR = Path(r'C:\Users\A0074837\Downloads')
+SHAREPOINT_ROOT = Path(r'C:\Users\A0074837\OneDrive - Telefonica\Planta interna SPC - Dados Premium')
+EXCEL_DESTINO = SHAREPOINT_ROOT / 'Analitico_Sigma_Fibra' / 'oc-sigma-online.xlsx'
+EXCEL_PADRAO = 'oc-sigma-dsp-*.xlsx'
+UNIFICADO_DESTINO = SHAREPOINT_ROOT / 'Analitico_Sigma_Fibra' / 'arquivo_unificado.txt'
+
+# Se True, usa a mesma sequência do GitHub após mover os 4 TXT:
+UNIFICAR_APOS_TXT = True
+
+# Os nomes e os diretórios abaixo reproduzem o script do GitHub "mudando arquivos de pasta".
+# Utilize o ano 2026 para reproduzir o padrão atual; ajuste no próximo ano se necessário.
+TXT_REGRAS = {
+    'FUNCIONARIO': ('TBL_OCORRENCIA_FUNCIONARIO_2026.TXT', SHAREPOINT_ROOT / 'tbl funcionario'),
+    'EQ':          ('TBL_OCORRENCIA_EQ-2026.TXT', SHAREPOINT_ROOT / 'tbl eq'),
+    'OCORRENCIA':  ('TBL_OCORRENCIA-2026.TXT', SHAREPOINT_ROOT / 'tbl oc'),
+    'SUSPEITA':    ('TBL_SUSPEITA-2026.TXT', SHAREPOINT_ROOT / 'tbl suspeita'),
+}
+
+ANO_TXT = "2026"
+TESTAR_TXT_AGORA = False  # True para testar após o login
+TXT_HORARIOS = {6, 9, 12, 15, 18, 21}
+EXCEL_TIMEOUT = 180
+REFRESH_SEGUNDOS = 600
+LOG = Path(__file__).with_suffix('.log')
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)s | %(message)s',
+    handlers=[logging.StreamHandler(), logging.FileHandler(LOG, encoding='utf-8')],
+)
+log = logging.getLogger('sigma_online_txt')
+
+
+def proxima_hora(agora=None):
+    agora = agora or datetime.now()
+    return agora.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+
+
+def proximo_horario_txt(agora=None):
+    agora = agora or datetime.now()
+    for acrescimo in range(2):
+        dia = agora.date() + timedelta(days=acrescimo)
+        for hora in sorted(TXT_HORARIOS):
+            quando = datetime.combine(dia, dtime(hour=hora))
+            if quando > agora:
+                return quando
+    raise RuntimeError('Falha ao calcular próximo TXT')
+
+
+def txt_identidade(nome):
+    n = nome.upper()
+    if not n.endswith('.TXT'):
+        return None
+    if re.fullmatch(r'TBL_OCORRENCIA_FUNCIONARIO.*\.TXT', n):
+        return 'FUNCIONARIO'
+    if re.fullmatch(r'TBL_OCORRENCIA_EQ.*\.TXT', n):
+        return 'EQ'
+    if re.fullmatch(r'TBL_OCORRENCIA.*\.TXT', n):
+        return 'OCORRENCIA'
+    if re.fullmatch(r'TBL_SUSPEITA.*\.TXT', n):
+        return 'SUSPEITA'
+    return None
+
+
+def assinatura(p):
+    try:
+        s = p.stat()
+        return (s.st_size, s.st_mtime_ns)
+    except (FileNotFoundError, PermissionError, OSError):
+        return None
+
+
+def snapshot_excel():
+    return {p: assinatura(p) for p in DOWNLOAD_DIR.glob(EXCEL_PADRAO) if p.is_file()}
+
+
+def snapshot_txt():
+    return {p: assinatura(p) for p in DOWNLOAD_DIR.iterdir() if p.is_file() and txt_identidade(p.name)}
+
+
+def aguardar_excel(antes):
+    end = time.monotonic() + EXCEL_TIMEOUT
+    anterior = None
+    while time.monotonic() < end:
+        novos = [(p, assinatura(p)) for p in DOWNLOAD_DIR.glob(EXCEL_PADRAO)
+                 if p.is_file() and assinatura(p) is not None
+                 and assinatura(p)[0] > 0 and antes.get(p) != assinatura(p)]
+        if len(novos) > 1:
+            raise RuntimeError('Múltiplos downloads Excel novos encontrados: operação cancelada.')
+        if novos and novos[0] == anterior and not list(DOWNLOAD_DIR.glob('*.crdownload')):
+            return novos[0][0]
+        anterior = novos[0] if novos else None
+        time.sleep(1)
+    raise TimeoutError('Excel não foi baixado dentro do prazo')
+
+
+def publicar_atomico(origem, destino):
+    """Copia para arquivo temporário na mesma pasta e só depois substitui o destino."""
+    if not destino.parent.is_dir():
+        raise FileNotFoundError(f'Pasta OneDrive não encontrada: {destino.parent}')
+    with NamedTemporaryFile(dir=destino.parent, prefix='sigma_', suffix='.tmp', delete=False) as t:
+        temporario = Path(t.name)
+    try:
+        shutil.copyfile(origem, temporario)
+        if temporario.stat().st_size != origem.stat().st_size:
+            raise IOError('Cópia incompleta')
+        for tentativa in range(5):
+            try:
+                os.replace(temporario, destino)
+                break
+            except PermissionError:
+                if tentativa == 4:
+                    raise
+                time.sleep(5)
+    finally:
+        temporario.unlink(missing_ok=True)
+
+
+def validar_excel(path):
+    if not zipfile.is_zipfile(path):
+        raise ValueError('Excel inválido')
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if 'oc-dsp' not in wb.sheetnames:
+            raise ValueError('Aba oc-dsp ausente')
+        colunas = next(wb['oc-dsp'].values, ())
+        if 'Ocorrência' not in colunas:
+            raise ValueError('Coluna Ocorrência ausente')
+    finally:
+        wb.close()
+
+
+def validar_txt(path):
+    """Checagem estrutural mínima sem modificar a codificação ou o conteúdo original."""
+    if path.stat().st_size == 0:
+        raise ValueError(f'TXT vazio: {path.name}')
+    with path.open('rb') as f:
+        amostra = f.read(8192)
+    if b'\0' in amostra:
+        raise ValueError(f'Conteúdo binário inesperado: {path.name}')
+    if b'|' not in amostra:
+        raise ValueError(f'Separador pipe não identificado: {path.name}')
+
+
+def processar_lote_txt(novos):
+    # Valida todos antes de substituir qualquer destino.
+    for p in novos.values():
+        validar_txt(p)
+    destinos = {k: TXT_REGRAS[k][1] / TXT_REGRAS[k][0] for k in novos}
+    # Nota: múltiplas substituições entre pastas não são uma transação atômica.
+    for k, p in novos.items():
+        publicar_atomico(p, destinos[k])
+        log.info('TXT atualizado: %s -> %s', p.name, destinos[k])
+    for p in novos.values():
+        try:
+            p.unlink()
+        except OSError:
+            log.warning('Publicado, mas não foi possível remover %s dos Downloads.', p.name)
+
+
+# ------------------- UNIFICAÇÃO CONFORME GITHUB -------------------
+# Fonte: olhod/Script-em-linguagem-M-para-utiliza-o-no-BI,
+# arquivo 'unificando arquivo sigma'.
+# Mantém leitura pipe, dtype=str, normalização das colunas, joins, filtros
+# de contratada, deduplicação keep='first' e saída UTF-8 pipe.
+CONTRATOS_EXCLUIR = [
+    'ABILITY_SJ', 'ABILITY_OS', 'TEL_INTERIOR',
+    'TEL_JI', 'TEL_PC_SC', 'TELEMONT'
+]
+
+
+def ler_txt_pipe(caminho: Path) -> pd.DataFrame:
+    """Lê TXT conforme original, preferindo UTF-8 e usando latin1 como fallback."""
+    for encoding in ('utf-8', 'latin1'):
+        try:
+            return pd.read_csv(
+                caminho, sep='|', dtype=str,
+                engine='python', encoding=encoding,
+                on_bad_lines='skip'
+            )
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f'Não foi possível decodificar: {caminho.name}')
+
+
+def norm(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [str(c).strip().upper() for c in df.columns]
+    return df
+
+
+def garantir_coluna(df: pd.DataFrame, coluna: str) -> pd.DataFrame:
+    df = df.copy()
+    if coluna not in df.columns:
+        df[coluna] = pd.NA
+    return df
+
+
+def unificar_txt_publicados() -> Path:
+    """Lê os 4 TXT JÁ MOVIDOS e gera um único arquivo_unificado.txt.
+
+    A publicação do unificado é atômica: falhas preservam a versão anterior.
+    Os 4 arquivos-base precisam existir e estar íntegros no destino.
+    """
+    caminhos = {
+        chave: pasta / nome
+        for chave, (nome, pasta) in TXT_REGRAS.items()
+    }
+    for chave, caminho in caminhos.items():
+        if not caminho.is_file():
+            raise FileNotFoundError(f'Não foi encontrado o TXT publicado ({chave}): {caminho}')
+        validar_txt(caminho)
+
+    log.info('Iniciando unificação após publicação do lote TXT...')
+    oc = norm(ler_txt_pipe(caminhos['OCORRENCIA']))
+    sus = norm(ler_txt_pipe(caminhos['SUSPEITA']))
+    eq = norm(ler_txt_pipe(caminhos['EQ']))
+    func = norm(ler_txt_pipe(caminhos['FUNCIONARIO']))
+
+    # Valida as chaves para não publicar resultados incorretos se a estrutura
+    # de algum TXT mudar. Em arquivos normais, as regras de merge não mudam.
+    obrigatorias = {
+        'OCORRENCIA': {'ID_OCORRENCIA', 'ID_SUSPEITA', 'CONTRATADA'},
+        'SUSPEITA': {'ID_SUSPEITA'},
+        'EQ': {'ID_OCORRENCIA'},
+        'FUNCIONARIO': {'ID_OCORRENCIA'},
+    }
+    for chave, df in [('OCORRENCIA', oc), ('SUSPEITA', sus),
+                      ('EQ', eq), ('FUNCIONARIO', func)]:
+        ausentes = obrigatorias[chave] - set(df.columns)
+        if ausentes:
+            raise ValueError(f'{chave}: colunas obrigatórias ausentes: {sorted(ausentes)}')
+    if oc.empty:
+        raise ValueError('TBL_OCORRENCIA sem registros. Unificado anterior preservado.')
+
+    # Seleção idêntica ao script do GitHub.
+    oc = garantir_coluna(garantir_coluna(oc, 'ID_OCORRENCIA'), 'ID_SUSPEITA')
+    sus = garantir_coluna(garantir_coluna(sus, 'ID_SUSPEITA'), 'TECNOLOGIA')
+    eq = garantir_coluna(garantir_coluna(garantir_coluna(eq, 'ID_OCORRENCIA'), 'CABO'), 'PRIMARIA')
+    func = garantir_coluna(garantir_coluna(func, 'ID_OCORRENCIA'), 'FUNCIONARIO')
+
+    sus_sel = sus[['ID_SUSPEITA', 'TECNOLOGIA']].copy().rename(
+        columns={'TECNOLOGIA': 'TECNOLOGIA'}
+    )
+    eq_sel = eq[['ID_OCORRENCIA', 'CABO', 'PRIMARIA']].copy().rename(
+        columns={'CABO': 'CABO', 'PRIMARIA': 'PRIMARIA'}
+    )
+    func_sel = func[['ID_OCORRENCIA', 'FUNCIONARIO']].copy().rename(
+        columns={'FUNCIONARIO': 'FUNCIONARIO'}
+    )
+
+    df = oc.merge(sus_sel, on='ID_SUSPEITA', how='left')
+    df = df.merge(eq_sel, on='ID_OCORRENCIA', how='left')
+    df = df.merge(func_sel, on='ID_OCORRENCIA', how='left')
+    linhas_pos_merge = len(df)
+    df = df[~df['CONTRATADA'].isin(CONTRATOS_EXCLUIR)]
+    # Preserva as duas operações de deduplicação do arquivo original.
+    df = df.drop_duplicates(subset=['ID_OCORRENCIA'], keep='first')
+    df = df.drop_duplicates(subset=['ID_OCORRENCIA'], keep='first')
+    if df.empty:
+        raise ValueError('Unificação não retornou linhas. Arquivo anterior preservado.')
+
+    if not UNIFICADO_DESTINO.parent.is_dir():
+        raise FileNotFoundError(f'Diretório de saída não encontrado: {UNIFICADO_DESTINO.parent}')
+
+    # Publica via arquivo temporário na mesma pasta do OneDrive. Não elimina
+    # o unificado anterior enquanto o novo ainda está em processamento.
+    with NamedTemporaryFile(
+        dir=UNIFICADO_DESTINO.parent, prefix='sigma_unificado_',
+        suffix='.tmp', delete=False
+    ) as tmp:
+        temporario = Path(tmp.name)
+    try:
+        df.to_csv(temporario, sep='|', index=False, encoding='utf-8')
+        if temporario.stat().st_size == 0:
+            raise ValueError('Unificado gerado vazio.')
+        for tentativa in range(5):
+            try:
+                os.replace(temporario, UNIFICADO_DESTINO)
+                break
+            except PermissionError:
+                if tentativa == 4:
+                    raise
+                time.sleep(5)
+    finally:
+        temporario.unlink(missing_ok=True)
+
+    log.info('UNIFICAÇÃO CONCLUÍDA | Merge: %s linhas | Final: %s linhas | %s colunas',
+             linhas_pos_merge, len(df), len(df.columns))
+    log.info('Unificado publicado: %s', UNIFICADO_DESTINO)
+    return UNIFICADO_DESTINO
+
+
+def lista_disponivel(driver):
+    if driver.find_elements(By.ID, 'tbl-ocorrencia_wrapper'):
+        return True
+    for modulo in driver.find_elements(By.ID, 'modulo-ocorrencia'):
+        if modulo.is_displayed() and modulo.is_enabled():
+            modulo.click()
+            return False
+    return False
+
+
+def aguardar_lista(driver, timeout=90):
+    WebDriverWait(driver, timeout).until(lambda d: lista_disponivel(d))
+    w = WebDriverWait(driver, timeout)
+    w.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, '.swal2-container')))
+    w.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, '#tbl-ocorrencia_processing')))
+
+
+def coletar_excel(driver):
+    driver.refresh()
+    aguardar_lista(driver)
+    w = WebDriverWait(driver, 60)
+    botao = w.until(EC.element_to_be_clickable(
+        (By.XPATH, "//button[@aria-controls='tbl-ocorrencia'][.//span[normalize-space()='Exportar Excel']]")
+    ))
+    antes = snapshot_excel()
+    botao.click()
+    arquivo = aguardar_excel(antes)
+    validar_excel(arquivo)
+    publicar_atomico(arquivo, EXCEL_DESTINO)
+    try:
+        arquivo.unlink()
+    except OSError:
+        log.warning('Excel publicado, mas download original não foi removido')
+    log.info('Excel atualizado: %s', EXCEL_DESTINO)
+
+
+def solicitar_txt(driver):
+    aguardar_lista(driver)
+    w = WebDriverWait(driver, 60)
+    def clicar(locator):
+        w.until(EC.element_to_be_clickable(locator)).click()
+    clicar((By.ID, 'btn-arquivos-ftp'))
+    clicar((By.XPATH, "//a[@onclick=\"montarListaDeAnosPorNomeEmpresa('SIGMA_EQ','TELEFONICA')\"]"))
+    clicar((By.XPATH, f"//a[@onclick=\"montarListaDeArquivosPorEmpresaEAno('SIGMA_EQ','TELEFONICA','{ANO_TXT}')\"]"))
+    nomes = {'OCORRENCIA':'TBL_OCORRENCIA.TXT', 'EQ':'TBL_OCORRENCIA_EQ.TXT',
+             'FUNCIONARIO':'TBL_OCORRENCIA_FUNCIONARIO.TXT', 'SUSPEITA':'TBL_SUSPEITA.TXT'}
+    novos = {}
+    for chave, nome in nomes.items():
+        antes = snapshot_txt()
+        clicar((By.XPATH, f"//button[@onclick=\"baixarArquivoFtp('SIGMA_EQ','TELEFONICA','{ANO_TXT}','{nome}')\"]"))
+        limite = time.monotonic() + 240
+        anterior = None
+        while time.monotonic() < limite:
+            candidatos = [(p, assinatura(p)) for p in DOWNLOAD_DIR.iterdir()
+                          if p.is_file() and txt_identidade(p.name) == chave]
+            candidatos = [(p, sig) for p, sig in candidatos if sig and sig[0] > 0 and antes.get(p) != sig]
+            if len(candidatos) == 1 and candidatos[0] == anterior and not list(DOWNLOAD_DIR.glob('*.crdownload')):
+                arquivo = candidatos[0][0]
+                validar_txt(arquivo)
+                novos[chave] = arquivo
+                log.info('TXT baixado: %s', arquivo.name)
+                break
+            anterior = candidatos[0] if len(candidatos) == 1 else None
+            time.sleep(2)
+        else:
+            raise TimeoutError(f'Download não confirmado: {nome}')
+    return novos
+
+
+def ciclo_txt(driver):
+    try:
+        novos = solicitar_txt(driver)
+        processar_lote_txt(novos)
+        log.info('Lote TXT concluído com 4 arquivos novos.')
+        if UNIFICAR_APOS_TXT:
+            try:
+                unificar_txt_publicados()
+            except Exception:
+                log.exception('Falha na unificação! Os quatro TXT já foram atualizados; '
+                              'o arquivo_unificado.txt anterior foi preservado.')
+                raise
+    finally:
+        driver.refresh()
+        aguardar_lista(driver)
+
+
+def main():
+    if not DOWNLOAD_DIR.is_dir():
+        raise FileNotFoundError(DOWNLOAD_DIR)
+    if not EXCEL_DESTINO.parent.is_dir():
+        raise FileNotFoundError(EXCEL_DESTINO.parent)
+    for _, pasta in TXT_REGRAS.values():
+        if not pasta.is_dir():
+            raise FileNotFoundError(f'Pasta TXT ausente: {pasta}')
+    if UNIFICAR_APOS_TXT and not UNIFICADO_DESTINO.parent.is_dir():
+        raise FileNotFoundError(f'Pasta do arquivo unificado ausente: {UNIFICADO_DESTINO.parent}')
+
+    opts = webdriver.ChromeOptions()
+    opts.add_experimental_option('prefs', {
+        'download.default_directory': str(DOWNLOAD_DIR),
+        'download.prompt_for_download': False,
+        'download.directory_upgrade': True,
+    })
+    driver = webdriver.Chrome(options=opts)
+    driver.set_page_load_timeout(70)
+    try:
+        driver.get(SIGMA_URL)
+        log.info('Faça login/CAPTCHA manualmente. Aguardando lista SIGMA...')
+        WebDriverWait(driver, 600).until(lambda d: lista_disponivel(d))
+        log.info('Sessão autenticada. Coleta Excel imediata.')
+        excel_proximo = datetime.now()
+        txt_proximo = datetime.now() if TESTAR_TXT_AGORA else proximo_horario_txt()
+        refresh_proximo = time.monotonic() + REFRESH_SEGUNDOS
+        while True:
+            agora = datetime.now()
+            try:
+                if agora >= excel_proximo:
+                    # Avança previamente; falha desta hora não impede as próximas.
+                    excel_proximo = proxima_hora(agora)
+                    coletar_excel(driver)
+                    refresh_proximo = time.monotonic() + REFRESH_SEGUNDOS
+                    log.info('Próximo Excel às %s', excel_proximo.strftime('%H:%M'))
+                elif agora >= txt_proximo:
+                    txt_proximo = proximo_horario_txt(agora)
+                    ciclo_txt(driver)
+                    log.info('Próximo lote TXT às %s', txt_proximo.strftime('%d/%m %H:%M'))
+                elif time.monotonic() >= refresh_proximo:
+                    driver.refresh()
+                    refresh_proximo = time.monotonic() + REFRESH_SEGUNDOS
+                    log.info('Refresh realizado')
+                time.sleep(2)
+            except (InvalidSessionIdException, NoSuchWindowException):
+                log.exception('Janela Selenium encerrada; finalizar execução.')
+                break
+            except Exception:
+                log.exception('Erro na operação. Arquivos anteriores preservados quando não houve publicação.')
+                refresh_proximo = time.monotonic() + REFRESH_SEGUNDOS
+                time.sleep(10)
+    except KeyboardInterrupt:
+        log.info('Encerrado pelo usuário (Ctrl+C)')
+    finally:
+        driver.quit()
+
+
+if __name__ == '__main__':
+    main()
